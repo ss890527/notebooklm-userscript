@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NotebookLM 一鍵生成互動式報告
 // @namespace    https://github.com/yueh-notebooklm
-// @version      12.11
+// @version      12.12
 // @updateURL    https://raw.githubusercontent.com/ss890527/notebooklm-userscript/main/notebooklm.meta.js
 // @downloadURL  https://raw.githubusercontent.com/ss890527/notebooklm-userscript/main/notebooklm.user.js
 // @description  開分頁就自動完成「取連結 → 建立筆記本 → 匯入來源 → 逐一生成互動式報告」；內建閱讀模式與斷點續跑
@@ -18,9 +18,17 @@
 // ==/UserScript==
 (function () {
   'use strict';
-  const VERSION = '12.11';
+  const VERSION = '12.12';
 
   /* ============================================================
+   * ★ v12.12 2026-12-26 切到別的分頁也能繼續
+   *   現象：畫面必須停在 NotebookLM，腳本才會往下執行。
+   *   根因（Chrome 159 實測）：隱藏分頁的計時器降到每分鐘 1 次、requestAnimationFrame 為 0 次；
+   *     淡入動畫停在 opacity 0，isVisible 會把已開啟的彈窗判成看不見。
+   *   修法：執行期間開本頁對本頁的 WebRTC 資料通道（實測維持每秒 1 次）、補跑畫面更新、
+   *     隱藏時不以動畫中的 opacity 判斷可見。未啟用成功只記警告，行為退回 v12.11。
+   *   限制：背景仍比前景慢；電腦睡眠、分頁被關閉或捨棄時無法執行。
+   *
    * ★ v12.11 2026-12-02 設定網址容錯與原因提示
    *   實況：貼上 showWebAppEndpoint() 的網址仍被擋「網址格式不符」。
    *   推論：執行記錄把長網址斷行，或複製到 /dev 網址；確切原因未確認。
@@ -597,8 +605,78 @@
     const r = el.getBoundingClientRect();
     if (r.width === 0 && r.height === 0) return false;
     const cs = getComputedStyle(el);
-    return cs.visibility !== 'hidden' && cs.display !== 'none' && cs.opacity !== '0';
+    if (cs.visibility === 'hidden' || cs.display === 'none') return false;
+    // 背景分頁的動畫不會前進，淡入中的彈窗會一直停在 opacity 0
+    return cs.opacity !== '0' || (document.hidden && el.getAnimations().length > 0);
   }
+  /**
+   * ★ v12.12 背景續跑：只在匯入／生成期間啟用，結束即關閉。
+   * Chrome 對隱藏分頁的計時器最慢每分鐘才放行一次；頁面有開啟中的 WebRTC 資料通道時維持每秒一次。
+   * 兩端都在本頁、不設 ICE 伺服器，不連外部主機。不可改用 Worker 計時：NotebookLM CSP 只允許 worker-src 'self'。
+   * 隱藏時 requestAnimationFrame 完全停止，另以計時器補跑，讓頁面自己的彈窗能繼續。
+   */
+  const keepAwake = (() => {
+    let held = false, installed = false, peers = null, seq = 0;
+    const frames = new Map();
+    function armFrame(id) {
+      const f = frames.get(id);
+      if (f && !f.timer) f.timer = setTimeout(() => f.fire(performance.now()), 16);
+    }
+    function installFrames() {
+      if (installed) return;
+      installed = true;
+      const raf = REAL_WINDOW.requestAnimationFrame.bind(REAL_WINDOW);
+      const caf = REAL_WINDOW.cancelAnimationFrame.bind(REAL_WINDOW);
+      const drop = id => {
+        const f = frames.get(id);
+        if (f) { clearTimeout(f.timer); frames.delete(id); }
+        caf(id);
+      };
+      REAL_WINDOW.requestAnimationFrame = cb => {
+        if (!held) return raf(cb);
+        const id = raf(ts => { const f = frames.get(id); if (f) f.fire(ts); });
+        frames.set(id, { timer: 0, fire(ts) { drop(id); cb(ts); } });
+        if (document.hidden) armFrame(id);
+        return id;
+      };
+      REAL_WINDOW.cancelAnimationFrame = drop;
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) [...frames.keys()].forEach(armFrame);
+      });
+    }
+    function closePeers() {
+      if (peers) peers.forEach(p => { try { p.close(); } catch (e) {} });
+      peers = null;
+    }
+    async function openPeers(mySeq) {
+      const PC = REAL_WINDOW.RTCPeerConnection;
+      if (typeof PC !== 'function') throw new Error('瀏覽器未提供 WebRTC');
+      const a = new PC(), b = new PC();
+      peers = [a, b];
+      a.onicecandidate = e => { if (e.candidate) b.addIceCandidate(e.candidate).catch(() => {}); };
+      b.onicecandidate = e => { if (e.candidate) a.addIceCandidate(e.candidate).catch(() => {}); };
+      const ch = a.createDataChannel('keep-awake');
+      ch.onopen = () => { if (seq === mySeq) UI.log('🌙 背景續跑已啟用：可以切到別的分頁'); };
+      await a.setLocalDescription(await a.createOffer());
+      await b.setRemoteDescription(a.localDescription);
+      await b.setLocalDescription(await b.createAnswer());
+      await a.setRemoteDescription(b.localDescription);
+    }
+    return {
+      set(on) {
+        if (on === held) return;
+        held = on;
+        const mySeq = ++seq;
+        if (!on) { closePeers(); return; }
+        try { installFrames(); } catch (e) { UI.log(`⚠️ 背景畫面更新備援未啟用：${e.message}`); }
+        openPeers(mySeq).catch(e => {
+          if (seq !== mySeq) return;
+          closePeers();
+          UI.log(`⚠️ 背景續跑未啟用（${e.message}），切走分頁會變慢`);
+        });
+      },
+    };
+  })();
   function label(el) {
     return (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title')))
         || el.textContent || '';
@@ -2211,6 +2289,7 @@
     const trusted = !!(opts && opts.confirmed);
 
     importing = true; stopFlag = false;
+    keepAwake.set(true);
     UI.arm();
     UI.setLayoutBtn(readMode(), true);
     UI.log(`📥 開始匯入流程（模式 ${CFG.IMPORT_MODE}）`);
@@ -2304,6 +2383,7 @@
       clearJob();
     } finally {
       importing = false;
+      keepAwake.set(running);
       UI.setLayoutBtn(readMode(), false);
     }
   }
@@ -2461,6 +2541,7 @@
   async function run(indices) {
     if (running) { UI.log('⚠️ 已在執行中'); return; }
     running = true; stopFlag = false; deepDumped = false;
+    keepAwake.set(true);
     UI.arm();
     UI.setLayoutBtn(readMode(), true);
     UI.btnRetry.style.display = 'none';
@@ -2553,6 +2634,7 @@
         try { await applyReadingLayout(); }   // 內部 writeMode 會同步按鈕
         catch (e) { UI.log(`⚠️ 版面套用失敗：${e.message}`); }
       }
+      keepAwake.set(running || importing);
     }
   }
 
@@ -2653,8 +2735,9 @@
 
     UI.log(`🔄 偵測到腳本自己發動的重整（${ago}s 前｜第 ${job.reloads || 0} 次｜${count} 個連結）`);
     UI.status('🔄 3 秒後自動續跑…（按 ⏹ 可取消）');
+    keepAwake.set(true);
     setTimeout(() => {
-      if (stopFlag) { UI.log('⏹ 已取消續跑'); clearJob(); return; }
+      if (stopFlag) { keepAwake.set(running || importing); UI.log('⏹ 已取消續跑'); clearJob(); return; }
       runImportAndGenerate(job.urls || null, { batchId: job.batchId || '' })
         .catch(err => UI.log(`⚠️ 續跑失敗：${err.message}`));
     }, 3000);
@@ -2711,11 +2794,13 @@
         let left = Math.round(CFG.AUTO_RUN_COUNTDOWN_MS / 1000);
         UI.log(`🚀 偵測到 ${got.urls.length} 個新連結，${left} 秒後自動開始（按 ⏹ 取消）`);
         UI.arm();
+        keepAwake.set(true);
 
         const tick = setInterval(() => {
           left--;
           if (stopFlag) {
             clearInterval(tick);
+            keepAwake.set(running || importing);
             UI.log('⏹ 已取消自動執行');
             UI.status('待命（自動執行已取消）');
             return;
